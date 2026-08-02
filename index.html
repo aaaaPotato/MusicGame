@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Phira Style — 音游 Demo</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; -webkit-user-select:none; user-select:none; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#05060f; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; touch-action:none; }
+  #game { display:block; width:100vw; height:100vh; touch-action:none; }
+
+  /* 覆盖层 */
+  .overlay {
+    position:fixed; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; color:#fff;
+    background:radial-gradient(ellipse at 50% 40%, rgba(80,40,160,.55), rgba(5,6,15,.96) 70%);
+    z-index:10; text-align:center; padding:24px;
+  }
+  .overlay.hidden { display:none; }
+  .title { font-size:clamp(28px,7vw,52px); font-weight:800; letter-spacing:2px;
+    background:linear-gradient(90deg,#7df9ff,#ff7df9,#ffe87d);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+    text-shadow:0 0 30px rgba(125,249,255,.35); }
+  .sub { margin-top:10px; font-size:14px; color:#9aa0c0; letter-spacing:1px; }
+  .btn { margin-top:28px; padding:14px 40px; font-size:18px; font-weight:700;
+    color:#05060f; background:linear-gradient(90deg,#7df9ff,#ff7df9);
+    border:none; border-radius:999px; cursor:pointer; letter-spacing:2px;
+    box-shadow:0 8px 30px rgba(125,249,255,.4); transition:transform .12s; }
+  .btn:active { transform:scale(.94); }
+  .tips { margin-top:24px; font-size:12px; color:#6b7090; line-height:1.9; }
+  .tips b { color:#7df9ff; }
+  .result-line { font-size:16px; color:#cfd4ff; margin:4px 0; }
+  .result-rank { font-size:64px; font-weight:900; margin:14px 0;
+    background:linear-gradient(90deg,#ffe87d,#ff7df9);
+    -webkit-background-clip:text; background-clip:text; color:transparent; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<!-- 开始界面 -->
+<div id="startScreen" class="overlay">
+  <div class="title">PHIRA STYLE</div>
+  <div class="sub">轻量音游 Demo · 手机端</div>
+  <button class="btn" id="startBtn">START</button>
+  <div class="tips">
+    <b>Tap</b> 蓝色音符 · 点击<br>
+    <b>Hold</b> 青色音符 · 长按到结束<br>
+    <b>Flick</b> 粉色音符 · 快速上滑<br>
+    <br>4 轨道下落式 · Perfect / Good / Miss 判定
+  </div>
+</div>
+
+<!-- 结算界面 -->
+<div id="endScreen" class="overlay hidden">
+  <div class="title" style="font-size:clamp(22px,5vw,36px)">RESULT</div>
+  <div class="result-rank" id="rank">S</div>
+  <div class="result-line" id="scoreLine">Score: 0</div>
+  <div class="result-line" id="accLine">Accuracy: 0%</div>
+  <div class="result-line" id="judgeLine">Perfect 0 · Good 0 · Miss 0</div>
+  <div class="result-line" id="comboLine">Max Combo: 0</div>
+  <button class="btn" id="retryBtn">RETRY</button>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+// ============ 画布 & 适配 ============
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  layout();
+}
+window.addEventListener('resize', resize);
+
+// ============ 布局参数 ============
+const LANES = 4;
+let laneW, laneX0, judgeY, noteH;
+function layout() {
+  laneW = Math.min(W / LANES, 110);     // 单轨道宽度
+  const totalW = laneW * LANES;
+  laneX0 = (W - totalW) / 2;
+  judgeY = H - 140;                       // 判定线 y
+  noteH = 26;                             // 音符高度
+}
+
+// ============ Web Audio 程序化音效 ============
+let audioCtx = null;
+let masterGain = null;
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.5;
+  masterGain.connect(audioCtx.destination);
+}
+// 击打音
+function playHit(freq = 880, type = 'tap') {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type === 'flick' ? 'triangle' : 'sine';
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(freq * 0.5, t + 0.08);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.35, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  o.connect(g); g.connect(masterGain);
+  o.start(t); o.stop(t + 0.13);
+}
+// Miss 音
+function playMiss() {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(160, t);
+  o.frequency.exponentialRampToValueAtTime(60, t + 0.15);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.18, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+  o.connect(g); g.connect(masterGain);
+  o.start(t); o.stop(t + 0.2);
+}
+// 背景节拍鼓点
+function playKick(t) {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.frequency.setValueAtTime(140, t);
+  o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.5, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+  o.connect(g); g.connect(masterGain);
+  o.start(t); o.stop(t + 0.2);
+}
+function playHat(t) {
+  if (!audioCtx) return;
+  const buf = audioCtx.createBuffer(1, 800, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<d.length;i++) d[i] = (Math.random()*2-1) * Math.pow(1 - i/d.length, 3);
+  const src = audioCtx.createBufferSource();
+  const g = audioCtx.createGain();
+  src.buffer = buf;
+  g.gain.setValueAtTime(0.12, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+  src.connect(g); g.connect(masterGain);
+  src.start(t);
+}
+
+// ============ 谱面生成 (BPM 同步) ============
+// note: {time, lane, type:'tap'|'hold'|'flick', dur?}
+const BPM = 160;
+const BEAT = 60 / BPM;          // 一拍秒数
+let chart = [];
+let songLen = 0;
+
+function genChart() {
+  chart = [];
+  // 8 小节 × 4 拍，每拍 2 个 16 分音符位置
+  const bars = 16;
+  let t = 1.6; // 前 1.6s 留白
+  const laneSeq = [0,1,2,3,2,1,0,1, 2,3,2,1,0,1,2,3];
+
+  for (let b = 0; b < bars; b++) {
+    const base = b * 4;
+    // 主拍 tap
+    for (let i = 0; i < 4; i++) {
+      const lane = (base + i) % LANES;
+      chart.push({ time: t, lane, type: 'tap' });
+      // 半拍点缀
+      if ((b + i) % 2 === 0) {
+        chart.push({ time: t + BEAT * 0.5, lane: (lane + 2) % LANES, type: 'tap' });
+      }
+      t += BEAT;
+    }
+    // 偶尔来个 hold
+    if (b % 3 === 1) {
+      chart.push({ time: t - BEAT * 2, lane: 0, type: 'hold', dur: BEAT * 1.5 });
+    }
+    // 偶尔来个 flick
+    if (b % 2 === 1) {
+      chart.push({ time: t - BEAT * 0.5, lane: 3, type: 'flick' });
+    }
+    // 高潮段密集 16 分
+    if (b === 7 || b === 15) {
+      let tt = t - BEAT * 4;
+      for (let i = 0; i < 16; i++) {
+        chart.push({ time: tt, lane: i % LANES, type: 'tap' });
+        tt += BEAT * 0.25;
+      }
+    }
+  }
+  songLen = t + 1.5;
+  chart.sort((a,b) => a.time - b.time);
+}
+
+// ============ 游戏状态 ============
+const state = {
+  running: false,
+  startTime: 0,
+  notes: [],       // 活动音符 (含已生成实例)
+  nextIdx: 0,
+  score: 0,
+  combo: 0,
+  maxCombo: 0,
+  perfect: 0, good: 0, miss: 0,
+  total: 0,
+  hits: [],        // 击打特效 {x,y,t,life,color}
+  judges: [],      // 判定文字 {x,y,t,life,text,color}
+  laneFlash: [0,0,0,0], // 轨道按下高光
+  bgPulse: 0,
+};
+
+// 判定窗口 (秒)
+const WIN_PERFECT = 0.045;
+const WIN_GOOD = 0.12;
+const WIN_MISS = 0.16;
+// 音符下落时长 (从生成到判定线)
+const FALL = 1.2;
+
+function resetGame() {
+  genChart();
+  state.running = true;
+  state.startTime = performance.now() / 1000;
+  state.notes = chart.map(n => ({...n, judged:false, holding:false}));
+  state.nextIdx = 0;
+  state.score = 0; state.combo = 0; state.maxCombo = 0;
+  state.perfect = state.good = state.miss = 0;
+  state.total = chart.length;
+  state.hits = []; state.judges = [];
+  state.laneFlash = [0,0,0,0];
+  state.bgPulse = 0;
+}
+
+function gameTime() {
+  return performance.now() / 1000 - state.startTime;
+}
+
+// ============ 输入 ============
+// 每个轨道的活跃触摸
+const laneTouches = {}; // lane -> {identifier, startY, startTime}
+
+function xToLane(x) {
+  if (x < laneX0 || x >= laneX0 + laneW * LANES) return -1;
+  return Math.floor((x - laneX0) / laneW);
+}
+
+function handleTouchStart(e) {
+  if (!state.running) return;
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    const lane = xToLane(t.clientX);
+    if (lane < 0) continue;
+    laneTouches[t.identifier] = { lane, startY: t.clientY, startTime: gameTime() };
+    state.laneFlash[lane] = 1;
+    tryTap(lane);
+  }
+}
+function handleTouchMove(e) {
+  if (!state.running) return;
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    const info = laneTouches[t.identifier];
+    if (!info) continue;
+    const dy = info.startY - t.clientY;
+    // flick 检测：上滑超过 40px
+    if (dy > 40) {
+      tryFlick(info.lane);
+      delete laneTouches[t.identifier];
+    }
+  }
+}
+function handleTouchEnd(e) {
+  if (!state.running) return;
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    delete laneTouches[t.identifier];
+  }
+}
+function handleMouseDown(e) {
+  if (!state.running) return;
+  const lane = xToLane(e.clientX);
+  if (lane < 0) return;
+  state.laneFlash[lane] = 1;
+  state._mouseLane = lane;
+  tryTap(lane);
+}
+function handleMouseUp() {
+  state._mouseLane = -1;
+}
+
+canvas.addEventListener('touchstart', handleTouchStart, {passive:false});
+canvas.addEventListener('touchmove', handleTouchMove, {passive:false});
+canvas.addEventListener('touchend', handleTouchEnd, {passive:false});
+canvas.addEventListener('touchcancel', handleTouchEnd, {passive:false});
+canvas.addEventListener('mousedown', handleMouseDown);
+canvas.addEventListener('mouseup', handleMouseUp);
+
+// ============ 判定逻辑 ============
+function findNote(lane, type) {
+  const now = gameTime();
+  let best = null, bestDt = Infinity;
+  for (let i = state.nextIdx; i < state.notes.length; i++) {
+    const n = state.notes[i];
+    if (n.time - now > WIN_MISS + 0.05) break; // 后续太远
+    if (n.judged) continue;
+    if (n.lane !== lane) continue;
+    if (type && n.type !== type) continue;
+    const dt = Math.abs(n.time - now);
+    if (dt < bestDt) { bestDt = dt; best = n; }
+  }
+  return best;
+}
+
+function tryTap(lane) {
+  // 优先 tap / hold 头部
+  let n = findNote(lane, 'tap');
+  if (!n) n = findNote(lane, 'hold');
+  if (!n) n = findNote(lane, 'flick'); // tap 也能消 flick 兜底（宽松）
+  if (!n) return;
+  const now = gameTime();
+  const dt = Math.abs(n.time - now);
+  if (dt > WIN_MISS) return; // 没到窗口
+  if (n.type === 'flick') {
+    // tap 命中 flick：算 good
+    judge(n, 'good');
+    return;
+  }
+  if (dt <= WIN_PERFECT) judge(n, 'perfect');
+  else if (dt <= WIN_GOOD) judge(n, 'good');
+  else judge(n, 'good');
+  if (n.type === 'hold') n.holding = true;
+}
+
+function tryFlick(lane) {
+  const n = findNote(lane, 'flick');
+  if (!n) {
+    // flick 也能消 tap，宽松点
+    const t = findNote(lane, 'tap');
+    if (t) { judge(t, 'good'); }
+    return;
+  }
+  const now = gameTime();
+  const dt = Math.abs(n.time - now);
+  if (dt > WIN_MISS) return;
+  if (dt <= WIN_PERFECT) judge(n, 'perfect');
+  else judge(n, 'good');
+}
+
+function judge(n, result) {
+  n.judged = true;
+  const cx = laneX0 + n.lane * laneW + laneW / 2;
+  const cy = judgeY;
+  if (result === 'perfect') {
+    state.perfect++; state.combo++; state.score += 1000000 / state.total;
+    state.hits.push({x:cx, y:cy, t:0, life:0.4, color:'#7df9ff'});
+    state.judges.push({x:cx, y:cy-20, t:0, life:0.5, text:'PERFECT', color:'#7df9ff'});
+    playHit(990, 'tap'); state.bgPulse = 1;
+  } else if (result === 'good') {
+    state.good++; state.combo++; state.score += 600000 / state.total;
+    state.hits.push({x:cx, y:cy, t:0, life:0.35, color:'#a0ffa0'});
+    state.judges.push({x:cx, y:cy-20, t:0, life:0.45, text:'GOOD', color:'#a0ffa0'});
+    playHit(660, 'tap');
+  } else {
+    state.miss++; state.combo = 0;
+    state.judges.push({x:cx, y:cy-20, t:0, life:0.4, text:'MISS', color:'#ff5577'});
+    playMiss();
+  }
+  if (state.combo > state.maxCombo) state.maxCombo = state.combo;
+}
+
+function checkMiss() {
+  const now = gameTime();
+  while (state.nextIdx < state.notes.length) {
+    const n = state.notes[state.nextIdx];
+    if (!n.judged && now - n.time > WIN_MISS) {
+      judge(n, 'miss');
+      state.nextIdx++;
+    } else if (n.judged) {
+      state.nextIdx++;
+    } else {
+      break;
+    }
+  }
+}
+
+// ============ 背景节拍调度 ============
+let lastBeatTime = -1;
+function scheduleBeat() {
+  const now = gameTime();
+  if (now < 0) return;
+  const beatIdx = Math.floor(now / BEAT);
+  const beatTime = beatIdx * BEAT;
+  if (beatTime !== lastBeatTime && beatTime <= now && beatTime > now - 0.05) {
+    lastBeatTime = beatTime;
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    if (beatIdx % 2 === 0) playKick(t);
+    playHat(t);
+  }
+}
+
+// ============ 渲染 ============
+function draw() {
+  const now = gameTime();
+
+  // 背景渐变 + 脉冲
+  const pulse = state.bgPulse;
+  state.bgPulse *= 0.92;
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, `rgb(${10+pulse*30},${8+pulse*15},${30+pulse*60})`);
+  g.addColorStop(1, '#05060f');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // 轨道
+  for (let i = 0; i < LANES; i++) {
+    const x = laneX0 + i * laneW;
+    // 轨道底
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.025)' : 'rgba(255,255,255,0.012)';
+    ctx.fillRect(x, 0, laneW, judgeY);
+    // 按下高光
+    if (state.laneFlash[i] > 0.01) {
+      ctx.fillStyle = `rgba(125,249,255,${0.18 * state.laneFlash[i]})`;
+      ctx.fillRect(x, 0, laneW, judgeY);
+      state.laneFlash[i] *= 0.85;
+    }
+    // 轨道分隔线
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, judgeY); ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(laneX0 + laneW*LANES, 0); ctx.lineTo(laneX0 + laneW*LANES, judgeY); ctx.stroke();
+
+  // 判定线
+  const lineGrad = ctx.createLinearGradient(laneX0, 0, laneX0+laneW*LANES, 0);
+  lineGrad.addColorStop(0, 'rgba(125,249,255,0)');
+  lineGrad.addColorStop(0.5, 'rgba(125,249,255,0.9)');
+  lineGrad.addColorStop(1, 'rgba(255,125,249,0)');
+  ctx.fillStyle = lineGrad;
+  ctx.fillRect(laneX0, judgeY - 2, laneW*LANES, 4);
+  // 判定线光晕
+  ctx.shadowColor = '#7df9ff'; ctx.shadowBlur = 20;
+  ctx.fillRect(laneX0, judgeY - 1, laneW*LANES, 2);
+  ctx.shadowBlur = 0;
+
+  // 音符
+  for (let i = state.nextIdx; i < state.notes.length; i++) {
+    const n = state.notes[i];
+    if (n.judged && n.type !== 'hold') continue;
+    const dt = n.time - now; // >0 在上方
+    if (dt > FALL) break;
+    if (dt < -WIN_MISS && n.judged) continue;
+
+    const y = judgeY - (dt / FALL) * judgeY;
+    const x = laneX0 + n.lane * laneW + 4;
+    const w = laneW - 8;
+
+    if (n.type === 'tap') {
+      drawNote(x, y - noteH/2, w, noteH, '#5fa8ff', '#7df9ff');
+    } else if (n.type === 'flick') {
+      drawNote(x, y - noteH/2, w, noteH, '#ff5fa8', '#ff7df9');
+      // 箭头
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.moveTo(x + w/2, y - noteH);
+      ctx.lineTo(x + w/2 - 6, y - noteH + 8);
+      ctx.lineTo(x + w/2 + 6, y - noteH + 8);
+      ctx.closePath(); ctx.fill();
+    } else if (n.type === 'hold') {
+      const tailH = (n.dur / FALL) * judgeY;
+      // 尾巴
+      ctx.fillStyle = 'rgba(95,200,200,0.35)';
+      ctx.fillRect(x, y - tailH, w, tailH + noteH/2);
+      ctx.strokeStyle = 'rgba(125,249,255,0.6)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x, y - tailH, w, tailH + noteH/2);
+      // 头
+      drawNote(x, y - noteH/2, w, noteH, '#3fcaca', '#7dffe9');
+      // 已按住消隐
+      if (n.judged && n.holding) {
+        const prog = Math.min(1, (now - n.time) / n.dur);
+        ctx.fillStyle = 'rgba(5,6,15,0.6)';
+        ctx.fillRect(x, y - tailH, w, tailH * prog);
+      }
+    }
+  }
+
+  // 击打特效
+  for (let i = state.hits.length - 1; i >= 0; i--) {
+    const h = state.hits[i];
+    h.t += 1/60;
+    if (h.t >= h.life) { state.hits.splice(i,1); continue; }
+    const p = h.t / h.life;
+    const r = 8 + p * 50;
+    ctx.strokeStyle = h.color;
+    ctx.globalAlpha = (1 - p) * 0.8;
+    ctx.lineWidth = 3 * (1 - p);
+    ctx.beginPath();
+    ctx.arc(h.x, h.y, r, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // 判定文字
+  for (let i = state.judges.length - 1; i >= 0; i--) {
+    const j = state.judges[i];
+    j.t += 1/60;
+    if (j.t >= j.life) { state.judges.splice(i,1); continue; }
+    const p = j.t / j.life;
+    ctx.globalAlpha = 1 - p;
+    ctx.fillStyle = j.color;
+    ctx.font = 'bold 18px -apple-system,sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(j.text, j.x, j.y - p * 30);
+    ctx.globalAlpha = 1;
+  }
+
+  // Combo 显示
+  if (state.combo > 0) {
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${36 + Math.min(state.combo,50)*0.2}px -apple-system,sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(125,249,255,0.6)'; ctx.shadowBlur = 15;
+    ctx.fillText(state.combo, W/2, H/2 - 20);
+    ctx.shadowBlur = 0;
+    ctx.font = '12px -apple-system,sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText('COMBO', W/2, H/2 + 4);
+  }
+
+  // 顶部 HUD
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px -apple-system,sans-serif';
+  ctx.fillText(Math.floor(state.score).toLocaleString(), 16, 32);
+  ctx.font = '10px -apple-system,sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('SCORE', 16, 46);
+
+  // 准确率
+  const judged = state.perfect + state.good + state.miss;
+  const acc = judged > 0
+    ? (state.perfect * 1 + state.good * 0.6) / judged * 100
+    : 100;
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 16px -apple-system,sans-serif';
+  ctx.fillText(acc.toFixed(2) + '%', W - 16, 30);
+  ctx.font = '10px -apple-system,sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fillText('ACCURACY', W - 16, 46);
+
+  // 进度条
+  const prog = Math.min(1, Math.max(0, now / songLen));
+  ctx.fillStyle = 'rgba(255,255,255,0.1)';
+  ctx.fillRect(0, 0, W, 3);
+  const progGrad = ctx.createLinearGradient(0,0,W,0);
+  progGrad.addColorStop(0, '#7df9ff'); progGrad.addColorStop(1, '#ff7df9');
+  ctx.fillStyle = progGrad;
+  ctx.fillRect(0, 0, W * prog, 3);
+}
+
+function drawNote(x, y, w, h, fill, glow) {
+  // 渐变填充
+  const g = ctx.createLinearGradient(x, y, x, y+h);
+  g.addColorStop(0, glow);
+  g.addColorStop(1, fill);
+  ctx.fillStyle = g;
+  roundRect(x, y, w, h, 6);
+  ctx.fill();
+  // 高光
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  roundRect(x+2, y+2, w-4, h*0.35, 4);
+  ctx.fill();
+  // 边光
+  ctx.shadowColor = glow; ctx.shadowBlur = 10;
+  ctx.strokeStyle = glow; ctx.lineWidth = 1;
+  roundRect(x, y, w, h, 6); ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+function roundRect(x,y,w,h,r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r);
+  ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r);
+  ctx.closePath();
+}
+
+// ============ 主循环 ============
+let rafId = null;
+function loop() {
+  if (!state.running) return;
+  scheduleBeat();
+  checkMiss();
+  draw();
+  const now = gameTime();
+  if (now > songLen && state.nextIdx >= state.notes.length) {
+    endGame();
+    return;
+  }
+  rafId = requestAnimationFrame(loop);
+}
+
+function endGame() {
+  state.running = false;
+  cancelAnimationFrame(rafId);
+  const judged = state.perfect + state.good + state.miss;
+  const acc = judged > 0 ? (state.perfect * 1 + state.good * 0.6) / judged * 100 : 0;
+  document.getElementById('scoreLine').textContent = 'Score: ' + Math.floor(state.score).toLocaleString();
+  document.getElementById('accLine').textContent = 'Accuracy: ' + acc.toFixed(2) + '%';
+  document.getElementById('judgeLine').textContent = `Perfect ${state.perfect} · Good ${state.good} · Miss ${state.miss}`;
+  document.getElementById('comboLine').textContent = 'Max Combo: ' + state.maxCombo;
+  let rank = 'D';
+  if (acc >= 99) rank = 'S';
+  else if (acc >= 95) rank = 'A';
+  else if (acc >= 90) rank = 'B';
+  else if (acc >= 80) rank = 'C';
+  document.getElementById('rank').textContent = rank;
+  document.getElementById('endScreen').classList.remove('hidden');
+}
+
+// ============ 启动 ============
+function startGame() {
+  initAudio();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  document.getElementById('startScreen').classList.add('hidden');
+  document.getElementById('endScreen').classList.add('hidden');
+  resetGame();
+  lastBeatTime = -1;
+  loop();
+}
+
+document.getElementById('startBtn').addEventListener('click', startGame);
+document.getElementById('retryBtn').addEventListener('click', startGame);
+
+resize();
+// 初始画一帧背景
+ctx.fillStyle = '#05060f';
+ctx.fillRect(0,0,W,H);
+
+})();
+</script>
+</body>
+</html>
