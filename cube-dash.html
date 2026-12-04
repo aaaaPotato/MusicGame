@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cube Dash · 方块跑酷</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: #0a0a14;
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  #wrap {
+    position: relative;
+    width: min(96vw, 900px);
+    aspect-ratio: 9 / 5;
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 0 0 2px #1c1c2e, 0 20px 60px rgba(0,0,0,.6), 0 0 80px rgba(80,120,255,.15);
+  }
+  canvas { display: block; width: 100%; height: 100%; background: #0d0d1a; }
+  #hint {
+    margin-top: 14px;
+    color: #6b6b88;
+    font-size: 13px;
+    letter-spacing: .5px;
+    text-align: center;
+  }
+  #hint b { color: #aab; }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="900" height="500"></canvas>
+  </div>
+  <div id="hint">
+    <b>空格 / ↑ / 点击</b> 跳跃(空中再按 = 二段跳) &nbsp;·&nbsp; <b>R</b> 重开 &nbsp;·&nbsp; <b>P</b> 暂停
+  </div>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;   // 900
+  const H = canvas.height;  // 500
+
+  // ---------- 游戏常量 ----------
+  const GROUND_Y = 420;            // 地面顶部 y
+  const PLAYER_X = 140;            // 玩家固定 x
+  const PLAYER_SIZE = 38;
+  const GRAVITY = 0.78;
+  const JUMP_V = -14.2;
+  const BASE_SPEED = 6.2;          // 初始滚动速度
+  const SPEED_GROWTH = 0.0016;     // 每帧速度增长(每帧累计距离也用作分数)
+  const MAX_SPEED = 13;
+
+  // 颜色主题
+  const COL = {
+    player: "#5cf0ff",
+    playerEdge: "#bff8ff",
+    trail: "rgba(92,240,255,",
+    wall: "#7b6cff",
+    wallEdge: "#c9c2ff",
+    spike: "#ff5c7a",
+    spikeEdge: "#ffc2cd",
+    ground: "#15152a",
+    groundTop: "#2a2a48",
+    gap: "#05050d",
+    text: "#e8e8ff",
+    dim: "#7a7a9c"
+  };
+
+  // ---------- 状态 ----------
+  let state = "ready"; // ready | playing | paused | dead
+  let speed = BASE_SPEED;
+  let distance = 0;          // 累计移动距离(也即分数基准)
+  let score = 0;
+  let best = +(localStorage.getItem("cubedash_best") || 0);
+  let frame = 0;
+  let obstacles = [];        // 障碍数组
+  let particles = [];        // 粒子
+  let trail = [];            // 玩家拖尾
+  let shake = 0;             // 屏幕震动
+
+  const player = {
+    x: PLAYER_X,
+    y: GROUND_Y - PLAYER_SIZE,
+    w: PLAYER_SIZE,
+    h: PLAYER_SIZE,
+    vy: 0,
+    onGround: true,
+    jumpsLeft: 2,             // 二段跳
+    squash: 1                 // 起跳/落地的形变
+  };
+
+  // ---------- 工具 ----------
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const randi = (a, b) => Math.floor(rand(a, b + 1));
+
+  // ---------- 障碍生成 ----------
+  // 难度等级随距离提升,障碍组合越来越复杂
+  function spawnObstacle() {
+    const lvl = difficultyLevel();
+    const types = ["low"]; // 最低难度只有矮墙
+    if (lvl >= 1) types.push("gap");
+    if (lvl >= 2) types.push("spike");
+    if (lvl >= 3) types.push("high");
+    if (lvl >= 4) types.push("spike", "double"); // 提高出现概率
+    if (lvl >= 5) types.push("gap");
+
+    const t = types[randi(0, types.length - 1)];
+    // 新障碍 x = max(当前最右障碍右侧 + 间距, 屏幕右侧 + 40)
+    const baseX = rightmostEdge() + gapFor(lvl, t === "gap" ? "long" : "short");
+    const startX = Math.max(baseX, W + 40);
+    const o = { type: t, x: startX, passed: false };
+
+    switch (t) {
+      case "low":     // 矮墙,单跳即可
+        o.w = randi(28, 46); o.h = randi(40, 70);
+        o.y = GROUND_Y - o.h;
+        break;
+      case "high":    // 高墙,需要二段跳/提前起跳
+        o.w = randi(30, 42); o.h = randi(95, 120);
+        o.y = GROUND_Y - o.h;
+        break;
+      case "spike":   // 尖刺,碰即死,较矮但站位刁钻
+        o.w = 26; o.h = 30;
+        o.y = GROUND_Y - o.h;
+        break;
+      case "gap":     // 深渊,必须跳过
+        o.w = randi(90, 130) + lvl * 6; o.h = 0;
+        o.y = GROUND_Y; o.isGap = true;
+        break;
+      case "double":  // 矮墙紧接尖刺,需要节奏
+        o.w = 30; o.h = 50; o.y = GROUND_Y - o.h;
+        o.follow = { type: "spike", w: 26, h: 30, y: GROUND_Y - 30, x: o.x + o.w + 60, passed: false };
+        break;
+    }
+    obstacles.push(o);
+    if (o.follow) obstacles.push(o.follow);
+  }
+
+  // 当前屏幕上最右障碍的右边缘 x
+  function rightmostEdge() {
+    let r = -Infinity;
+    for (const o of obstacles) r = Math.max(r, o.x + (o.w || 0));
+    return r === -Infinity ? W : r;
+  }
+
+  // 难度等级 0..7+
+  function difficultyLevel() {
+    return Math.min(7, Math.floor(distance / 1400));
+  }
+
+  // 障碍间距:难度越高越紧凑
+  function gapFor(lvl, kind) {
+    const base = kind === "long" ? 220 : 150;
+    const minGap = kind === "long" ? 150 : 110;
+    return Math.max(minGap, base - lvl * 14 + rand(-15, 25));
+  }
+
+  // ---------- 输入 ----------
+  function jump() {
+    if (state === "ready") startGame();
+    if (state === "dead") return;
+    if (state !== "playing") return;
+    if (player.jumpsLeft > 0) {
+      // 第二段跳力度略小,手感更真实
+      player.vy = player.onGround ? JUMP_V : JUMP_V * 0.86;
+      player.onGround = false;
+      player.jumpsLeft--;
+      player.squash = 0.7;
+      spawnJumpParticles();
+    }
+  }
+
+  function startGame() {
+    resetGame();
+    state = "playing";
+  }
+
+  function resetGame() {
+    speed = BASE_SPEED;
+    distance = 0; score = 0; frame = 0;
+    obstacles = []; particles = []; trail = [];
+    shake = 0;
+    player.y = GROUND_Y - PLAYER_SIZE;
+    player.vy = 0; player.onGround = true; player.jumpsLeft = 2; player.squash = 1;
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); jump(); }
+    else if (e.code === "KeyR") { resetGame(); state = "playing"; }
+    else if (e.code === "KeyP") {
+      if (state === "playing") state = "paused";
+      else if (state === "paused") state = "playing";
+    }
+  });
+  canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); jump(); });
+
+  // ---------- 粒子 ----------
+  function spawnJumpParticles() {
+    for (let i = 0; i < 10; i++) {
+      particles.push({
+        x: player.x + player.w / 2,
+        y: player.y + player.h,
+        vx: rand(-2.5, 2.5),
+        vy: rand(-1, 2),
+        life: rand(18, 32),
+        max: 32,
+        r: rand(2, 4),
+        col: COL.player
+      });
+    }
+  }
+  function spawnDeathParticles() {
+    for (let i = 0; i < 60; i++) {
+      const a = rand(0, Math.PI * 2), s = rand(2, 9);
+      particles.push({
+        x: player.x + player.w / 2,
+        y: player.y + player.h / 2,
+        vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+        life: rand(30, 60), max: 60,
+        r: rand(2, 5),
+        col: Math.random() < 0.5 ? COL.player : COL.spike
+      });
+    }
+  }
+
+  // ---------- 物理与更新 ----------
+  function update() {
+    // 非进行中时,仍让粒子与震动衰减,保证死亡特效播放
+    if (state !== "playing") {
+      for (const p of particles) { p.x += p.vx; p.y += p.vy; p.vy += 0.18; p.life--; }
+      particles = particles.filter(p => p.life > 0);
+      if (shake > 0) shake *= 0.9;
+      return;
+    }
+    frame++;
+
+    // 速度递增
+    speed = Math.min(MAX_SPEED, speed + SPEED_GROWTH);
+    distance += speed;
+    score = Math.floor(distance / 8);
+
+    // 玩家物理
+    player.vy += GRAVITY;
+    player.y += player.vy;
+
+    // 地面/深渊判定
+    const onSolidGround = isOnSolidGround(player.x, player.w, player.y + player.h);
+    if (player.vy >= 0 && player.y + player.h >= GROUND_Y && onSolidGround) {
+      if (!player.onGround) { player.squash = 1.3; } // 落地形变
+      player.y = GROUND_Y - player.h;
+      player.vy = 0;
+      player.onGround = true;
+      player.jumpsLeft = 2;
+    } else if (player.vy >= 0 && player.y + player.h >= GROUND_Y && !onSolidGround) {
+      // 在深渊上方继续下落 -> 掉出屏幕死亡
+      if (player.y > H + 40) die();
+    } else {
+      player.onGround = false;
+    }
+    // 形变回弹
+    player.squash += (1 - player.squash) * 0.18;
+
+    // 拖尾
+    trail.push({ x: player.x, y: player.y, w: player.w, h: player.h, life: 14 });
+    if (trail.length > 14) trail.shift();
+    for (const t of trail) t.life--;
+
+    // 生成障碍(基于屏幕坐标)
+    maybeSpawn();
+
+    // 移动障碍
+    for (const o of obstacles) o.x -= speed;
+    // 移除离开屏幕的
+    obstacles = obstacles.filter(o => o.x + (o.w || 0) > -20);
+
+    // 计分:越过障碍加分
+    for (const o of obstacles) {
+      if (!o.passed && o.x + (o.w || 0) < player.x) {
+        o.passed = true;
+        score += 5;
+      }
+    }
+
+    // 碰撞检测
+    for (const o of obstacles) {
+      if (o.isGap) continue; // 深渊用下落判定
+      if (aabb(player, o)) {
+        // 尖刺:用更小的判定盒,避免擦边即死太挫败
+        if (o.type === "spike") {
+          const sx = o.x + 6, sy = o.y + 6, sw = o.w - 12, sh = o.h - 6;
+          if (player.x < sx + sw && player.x + player.w > sx &&
+              player.y < sy + sh && player.y + player.h > sy) die();
+        } else {
+          die();
+        }
+      }
+    }
+
+    // 粒子更新
+    for (const p of particles) {
+      p.x += p.vx; p.y += p.vy; p.vy += 0.18; p.life--;
+    }
+    particles = particles.filter(p => p.life > 0);
+
+    if (shake > 0) shake *= 0.9;
+  }
+
+  // 屏幕坐标视角下是否在实地上(用于判定深渊)
+  function isOnSolidGround(px, pw, pyBottom) {
+    // 玩家脚底是否落在某个 gap 之上
+    const footLeft = px, footRight = px + pw;
+    for (const o of obstacles) {
+      if (!o.isGap) continue;
+      // 屏幕坐标下 gap 占据 [o.x, o.x+o.w]
+      if (footRight > o.x + 4 && footLeft < o.x + o.w - 4) {
+        return false; // 跨在深渊上
+      }
+    }
+    return pyBottom >= GROUND_Y - 2;
+  }
+
+  function maybeSpawn() {
+    // 当屏幕上没有障碍,或最右障碍距右侧边缘小于阈值,则生成
+    if (obstacles.length === 0) { spawnObstacle(); return; }
+    let rightmost = -Infinity;
+    for (const o of obstacles) rightmost = Math.max(rightmost, o.x + (o.w || 0));
+    if (rightmost < W - 40) spawnObstacle();
+  }
+
+  function aabb(a, b) {
+    return a.x < b.x + (b.w || 0) && a.x + a.w > b.x &&
+           a.y < b.y + (b.h || 0) && a.y + a.h > b.y;
+  }
+
+  function die() {
+    if (state === "dead") return;
+    state = "dead";
+    shake = 14;
+    spawnDeathParticles();
+    if (score > best) { best = score; localStorage.setItem("cubedash_best", best); }
+  }
+
+  // ---------- 渲染 ----------
+  function draw() {
+    ctx.save();
+    // 屏幕震动
+    if (shake > 0.5) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+
+    drawBackground();
+    drawGround();
+    drawObstacles();
+    drawTrail();
+    drawPlayer();
+    drawParticles();
+    ctx.restore();
+
+    drawHUD();
+
+    if (state === "ready") drawOverlay("Cube Dash", "按 空格 / 点击 开始", "#5cf0ff");
+    else if (state === "paused") drawOverlay("已暂停", "按 P 继续", "#ffd86b");
+    else if (state === "dead") drawOverlay("Game Over", `得分 ${score}   最高 ${best}\n按 R 或 空格 重开`, "#ff5c7a");
+  }
+
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#0d1030");
+    g.addColorStop(0.6, "#15172e");
+    g.addColorStop(1, "#0a0a18");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // 远景方块网格(视差滚动)
+    const off = (distance * 0.15) % 60;
+    ctx.fillStyle = "rgba(120,140,255,0.05)";
+    for (let x = -off; x < W; x += 60) {
+      for (let y = 40; y < GROUND_Y - 60; y += 60) {
+        ctx.fillRect(x, y, 58, 58);
+      }
+    }
+    // 飘动的霓虹光点
+    ctx.fillStyle = "rgba(92,240,255,0.5)";
+    for (let i = 0; i < 5; i++) {
+      const px = (W - (distance * 0.4 + i * 220)) % (W + 60);
+      const x = px < 0 ? px + W + 60 : px;
+      const y = 60 + i * 50 + Math.sin((distance + i * 80) * 0.02) * 8;
+      ctx.fillRect(x, y, 3, 3);
+    }
+  }
+
+  function drawGround() {
+    // 地面块
+    ctx.fillStyle = COL.ground;
+    ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+    // 地面顶线(霓虹)
+    ctx.fillStyle = COL.groundTop;
+    ctx.fillRect(0, GROUND_Y, W, 3);
+    ctx.fillStyle = "rgba(92,240,255,0.25)";
+    ctx.fillRect(0, GROUND_Y - 1, W, 1);
+
+    // 地面纹理(滚动)
+    const off = distance % 40;
+    ctx.strokeStyle = "rgba(255,255,255,0.04)";
+    ctx.lineWidth = 1;
+    for (let x = -off; x < W; x += 40) {
+      ctx.beginPath();
+      ctx.moveTo(x, GROUND_Y + 4);
+      ctx.lineTo(x + 20, H);
+      ctx.stroke();
+    }
+
+    // 深渊
+    for (const o of obstacles) {
+      if (!o.isGap) continue;
+      ctx.fillStyle = COL.gap;
+      ctx.fillRect(o.x, GROUND_Y, o.w, H - GROUND_Y);
+      // 深渊边缘高亮
+      ctx.fillStyle = "rgba(255,92,122,0.5)";
+      ctx.fillRect(o.x, GROUND_Y, 2, H - GROUND_Y);
+      ctx.fillRect(o.x + o.w - 2, GROUND_Y, 2, H - GROUND_Y);
+    }
+  }
+
+  function drawObstacles() {
+    for (const o of obstacles) {
+      if (o.isGap) continue;
+      if (o.type === "spike") drawSpike(o);
+      else drawWall(o);
+    }
+  }
+
+  function drawWall(o) {
+    // 主体
+    ctx.fillStyle = COL.wall;
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    // 顶部高光边
+    ctx.fillStyle = COL.wallEdge;
+    ctx.fillRect(o.x, o.y, o.w, 3);
+    // 内部分割线(像素感)
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    for (let y = o.y + 12; y < o.y + o.h; y += 12) {
+      ctx.fillRect(o.x + 2, y, o.w - 4, 1);
+    }
+    // 左右暗边
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.fillRect(o.x, o.y, 2, o.h);
+    ctx.fillRect(o.x + o.w - 2, o.y, 2, o.h);
+  }
+
+  function drawSpike(o) {
+    // 三角尖刺
+    ctx.fillStyle = COL.spike;
+    ctx.beginPath();
+    ctx.moveTo(o.x, o.y + o.h);
+    ctx.lineTo(o.x + o.w / 2, o.y);
+    ctx.lineTo(o.x + o.w, o.y + o.h);
+    ctx.closePath();
+    ctx.fill();
+    // 高光
+    ctx.fillStyle = COL.spikeEdge;
+    ctx.beginPath();
+    ctx.moveTo(o.x + o.w / 2, o.y);
+    ctx.lineTo(o.x + o.w / 2 + 3, o.y + 6);
+    ctx.lineTo(o.x + o.w / 2 - 3, o.y + 6);
+    ctx.closePath();
+    ctx.fill();
+    // 底座
+    ctx.fillStyle = "rgba(255,92,122,0.4)";
+    ctx.fillRect(o.x, o.y + o.h - 3, o.w, 3);
+  }
+
+  function drawTrail() {
+    for (let i = 0; i < trail.length; i++) {
+      const t = trail[i];
+      const a = (t.life / 14) * 0.35 * (i / trail.length);
+      ctx.fillStyle = COL.trail + a + ")";
+      ctx.fillRect(t.x, t.y, t.w, t.h);
+    }
+  }
+
+  function drawPlayer() {
+    const sq = player.squash;
+    const w = player.w / sq;
+    const h = player.h * sq;
+    const x = player.x + (player.w - w) / 2;
+    const y = player.y + (player.h - h);
+
+    // 发光
+    ctx.shadowColor = COL.player;
+    ctx.shadowBlur = 18;
+    ctx.fillStyle = COL.player;
+    ctx.fillRect(x, y, w, h);
+    ctx.shadowBlur = 0;
+
+    // 高光边
+    ctx.fillStyle = COL.playerEdge;
+    ctx.fillRect(x, y, w, 3);
+    ctx.fillRect(x, y, 3, h);
+    // 眼睛(小细节,让方块有性格)
+    ctx.fillStyle = "#0a0a14";
+    const eyeY = y + h * 0.32;
+    ctx.fillRect(x + w * 0.55, eyeY, 5, 5);
+    ctx.fillRect(x + w * 0.78, eyeY, 5, 5);
+    // 暗边
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.fillRect(x + w - 3, y, 3, h);
+    ctx.fillRect(x, y + h - 3, w, 3);
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      const a = Math.max(0, p.life / p.max);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.col;
+      ctx.fillRect(p.x - p.r / 2, p.y - p.r / 2, p.r, p.r);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHUD() {
+    // 分数
+    ctx.fillStyle = COL.text;
+    ctx.font = "bold 26px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(String(score), 20, 38);
+    ctx.fillStyle = COL.dim;
+    ctx.font = "12px 'Segoe UI', sans-serif";
+    ctx.fillText("SCORE", 22, 54);
+
+    // 最高分
+    ctx.textAlign = "right";
+    ctx.fillStyle = COL.dim;
+    ctx.font = "12px 'Segoe UI', sans-serif";
+    ctx.fillText("BEST", W - 22, 28);
+    ctx.fillStyle = "#ffd86b";
+    ctx.font = "bold 20px 'Segoe UI', sans-serif";
+    ctx.fillText(String(best), W - 20, 50);
+
+    // 速度条
+    const sp = (speed - BASE_SPEED) / (MAX_SPEED - BASE_SPEED);
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(W / 2 - 60, 24, 120, 6);
+    ctx.fillStyle = sp > 0.8 ? "#ff5c7a" : "#5cf0ff";
+    ctx.fillRect(W / 2 - 60, 24, 120 * sp, 6);
+    ctx.fillStyle = COL.dim;
+    ctx.font = "10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("SPEED", W / 2, 46);
+
+    // 二段跳指示
+    if (state === "playing") {
+      for (let i = 0; i < 2; i++) {
+        ctx.fillStyle = i < player.jumpsLeft ? COL.player : "rgba(255,255,255,0.12)";
+        ctx.fillRect(20 + i * 14, H - 26, 10, 10);
+      }
+      ctx.fillStyle = COL.dim;
+      ctx.font = "10px 'Segoe UI', sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText("JUMP", 20, H - 30);
+    }
+  }
+
+  function drawOverlay(title, sub, color) {
+    ctx.fillStyle = "rgba(5,5,13,0.62)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = color;
+    ctx.font = "bold 52px 'Segoe UI', sans-serif";
+    ctx.shadowColor = color; ctx.shadowBlur = 24;
+    ctx.fillText(title, W / 2, H / 2 - 10);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = COL.text;
+    ctx.font = "16px 'Segoe UI', sans-serif";
+    const lines = sub.split("\n");
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, H / 2 + 30 + i * 24));
+  }
+
+  // ---------- 主循环 ----------
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+  loop();
+
+  // 在 ready/dead 状态下,空格也能开始/重开
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" && (state === "ready" || state === "dead")) {
+      e.preventDefault();
+      resetGame();
+      state = "playing";
+    }
+  });
+})();
+</script>
+</body>
+</html>
